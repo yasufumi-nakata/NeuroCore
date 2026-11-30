@@ -74,6 +74,27 @@ def group_key(record, unit):
     raise ValueError(f"Unsupported group unit: {unit}")
 
 
+def group_test_indices_by_exposure(records, assignments, test_records):
+    """Group test windows by their participant's presence in the frozen partitions."""
+    participants = {"train": set(), "validation": set()}
+    for row in records:
+        partition = assignments.get(row["record_id"])
+        if partition in participants:
+            participants[partition].add(group_key(row, "participant"))
+
+    groups = {"in_train": [], "in_validation_only": [], "in_neither": []}
+    for i, row in enumerate(test_records):
+        person = group_key(row, "participant")
+        if person in participants["train"]:
+            group = "in_train"
+        elif person in participants["validation"]:
+            group = "in_validation_only"
+        else:
+            group = "in_neither"
+        groups[group].append(i)
+    return groups
+
+
 def validate_records(records):
     errors, warnings, identifiers = [], [], set()
     for index, record in enumerate(records):
@@ -556,6 +577,15 @@ def evaluate(records, split, predictions, training=None, resource=None, episodes
     report = {"schema_version": VERSION, "checkpoint_id": next(iter(checkpoint_ids)) if len(checkpoint_ids) == 1 else None, "checkpoint_sha256": checkpoint_sha, "status": "blocked", "data_validation": validation, "integrity_errors": errors, "test_records": len(test_records), "test_participants": len({group_key(row, "participant") for row in test_records}), "classes": classes, "generalization_scope": split.get("generalization_scope"), "metrics": {}, "eeg_increment": {}, "resource_feasibility": resource_checks(resource, checkpoint_sha, max_latency_ms), "harness_replay": replay_metrics(episodes or [], artifact_root, test_ids, checkpoint_sha), "preprocessing_causality": preprocessing_checks(test_records), "negative_controls": negative_control_checks(test_records, indexed, artifact_root, (training or {}).get("source_flat_manifest_sha256")), "autonomous_agent_validated": False, "interpretation": "Observed action prediction is a proxy. EEG-based autonomous behavior requires independently scored harness replay and an EEG contribution beyond context."}
     if errors or not test_records:
         return report
+    groups = group_test_indices_by_exposure(records, split["assignments"], test_records)
+    exposure = {}
+    for group, indices in groups.items():
+        exposure[group] = {
+            "participants": len({group_key(test_records[i], "participant") for i in indices}),
+            "records": len(indices),
+            "metrics": {},
+        }
+    report["test_participant_exposure"] = exposure
     complete_variants = []
     for variant in VARIANTS:
         available_ids = {rid for name, rid in indexed if name == variant}
@@ -564,6 +594,14 @@ def evaluate(records, split, predictions, training=None, resource=None, episodes
             continue
         rows = [(row["label"]["value"], indexed[(variant, row["record_id"])]["probabilities"], indexed[(variant, row["record_id"])].get("abstain", False)) for row in test_records]
         report["metrics"][variant] = classification_metrics(rows, classes)
+        for group, indices in groups.items():
+            if len(indices) == len(rows):
+                score = report["metrics"][variant]
+            else:
+                score = classification_metrics([rows[i] for i in indices], classes)
+            fields = ("status", "reason", "class_counts", "missing_classes", "forced_accuracy",
+                      "balanced_accuracy", "coverage", "selective_accuracy")
+            exposure[group]["metrics"][variant] = {field: score[field] for field in fields if field in score}
         complete_variants.append(variant)
     if "fused" in complete_variants:
         for other in ("context_only", "eeg_shuffled", "eeg_time_shifted"):

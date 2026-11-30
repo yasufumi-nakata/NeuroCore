@@ -97,10 +97,56 @@ class MetricTests(unittest.TestCase):
                 predictions.append({"record_id": row["record_id"], "variant": "eeg_only", "checkpoint_id": "fixture", "checkpoint_sha256": "b" * 64, "probabilities": {name: float(name == row["label"]["value"]) for name in ("left", "right")}})
         report = bench.evaluate(rows, split, predictions, training)
         self.assertEqual(report["metrics"]["eeg_only"]["macro_f1"], 1.)
+        exposure = report["test_participant_exposure"]
+        self.assertEqual(exposure["in_neither"]["participants"], report["test_participants"])
+        self.assertEqual(exposure["in_train"]["metrics"]["eeg_only"]["status"], "unavailable")
         self.assertEqual(report["status"], "evaluated_goal_unproven")
         self.assertFalse(report["autonomous_agent_validated"])
         self.assertFalse(report["held_out_replay_validated"])
         self.assertIsNone(report["harness_replay"]["task_completion_rate"])
+
+    def test_mixed_session_holdout_reports_disjoint_participant_strata(self):
+        # A appears in train and validation, B only in validation. C has an excluded row.
+        layout = [
+            ("a-train", "a", "train", "left"), ("a-val", "a", "validation", "left"),
+            ("b-val", "b", "validation", "left"), ("c-excluded", "c", None, "right"),
+            ("a-test-1", "alias", "test", "right"), ("a-test-2", "alias", "test", "left"),
+            ("b-test", "b", "test", "left"), ("c-test", "c", "test", "right"),
+        ]
+        rows = []
+        for i, (rid, person, part, label) in enumerate(layout):
+            row = fixture_record(rid, person, i * 30., label)
+            row["session_id"] = rid
+            if person in ("a", "alias"):
+                row["subject_group_id"] = "linked-A"
+            if person == "alias":
+                row["source_dataset_id"] = "second-cohort"
+            rows.append(row)
+        split = {
+            "records_sha256": bench.record_digest(rows), "unit": "session", "embargo_s": 10.,
+            "assignments": {rid: part for rid, _, part, _ in layout if part},
+            "excluded": {"c-excluded": "quality exclusion"},
+        }
+        training = {"training_record_ids": ["a-train"], "split_manifest_sha256": bench.canonical_hash(split),
+                    "checkpoint_sha256": "b" * 64, "model_selection_partition": "validation", "test_used_for_tuning": False}
+        predictions = [
+            {"record_id": rid, "variant": "eeg_only", "checkpoint_id": "fixture", "checkpoint_sha256": "b" * 64,
+             "probabilities": {"left": float(rid != "c-test"), "right": float(rid == "c-test")},
+             "abstain": rid == "a-test-2"}
+            for rid, _, part, _ in layout if part == "test"
+        ]
+        report = bench.evaluate(rows, split, predictions, training)
+        self.assertFalse(report["integrity_errors"])
+        groups = report["test_participant_exposure"]
+        self.assertEqual({name: (g["participants"], g["records"]) for name, g in groups.items()},
+                         {"in_train": (1, 2), "in_validation_only": (1, 1), "in_neither": (1, 1)})
+        scores = {name: group["metrics"]["eeg_only"] for name, group in groups.items()}
+        self.assertEqual(scores["in_train"]["forced_accuracy"], .5)
+        self.assertEqual(scores["in_train"]["coverage"], .5)
+        self.assertEqual(scores["in_train"]["selective_accuracy"], 0.)
+        self.assertEqual(scores["in_validation_only"]["missing_classes"], ["right"])
+        self.assertEqual(scores["in_neither"]["forced_accuracy"], 1.)
+        self.assertNotIn("fused", groups["in_train"]["metrics"])
 
     def test_abstention_counts_as_false_negative_and_no_hidden_accuracy_gain(self):
         rows = [("A", {"A": .8, "B": .2}, False), ("A", {"A": .4, "B": .6}, False), ("B", {"A": .3, "B": .7}, True)]
